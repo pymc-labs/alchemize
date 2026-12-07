@@ -261,34 +261,19 @@ This creates an **exact `log(2)` offset per Half* parameter** in logp comparison
 
 ### How to handle it
 
-**Option A (recommended for logp validation):** Use the Half distribution and add a
-correction potential:
-
-```python
-n_half_params = 0  # count how many Half* distributions you use
-
-sigma = pm.HalfCauchy("sigma", beta=5)  # Stan: real<lower=0> sigma ~ cauchy(0,5)
-n_half_params += 1
-
-tau = pm.HalfNormal("tau", sigma=1)  # Stan: real<lower=0> tau ~ normal(0,1)
-n_half_params += 1
-
-# Correct the log(2) offset for exact logp match with Stan
-pm.Potential("half_dist_correction", -n_half_params * pt.log(2.0))
-```
-
-**Option B:** Use Gamma/InverseGamma/Exponential distributions that naturally have
-positive support (no `log(2)` issue since they're not "half" versions of symmetric
-distributions).
+Just use PyMC's native `Half*` distributions (`pm.HalfNormal`, `pm.HalfCauchy`, `pm.HalfStudentT`).
+Do **NOT** add manual `pm.Potential("half_dist_correction", -pt.log(2.0))` terms: the validator
+compares log-density differences up to an additive constant on the constrained scale, so constant
+normalizing offsets are handled automatically without cluttering the model.
 
 ### Affected patterns
 
-| Stan Pattern | Naive PyMC (WRONG logp) | Corrected PyMC |
-|---|---|---|
-| `real<lower=0> x ~ cauchy(0, s)` | `pm.HalfCauchy(beta=s)` | + correction potential |
-| `real<lower=0> x ~ normal(0, s)` | `pm.HalfNormal(sigma=s)` | + correction potential |
-| `real<lower=0> x ~ student_t(nu, 0, s)` | `pm.HalfStudentT(nu=nu, sigma=s)` | + correction potential |
-| `real<lower=0> x` (no prior) | `pm.HalfFlat()` | + correction potential |
+| Stan Pattern | Idiomatic PyMC |
+|---|---|
+| `real<lower=0> x ~ cauchy(0, s)` | `pm.HalfCauchy("x", beta=s)` |
+| `real<lower=0> x ~ normal(0, s)` | `pm.HalfNormal("x", sigma=s)` |
+| `real<lower=0> x ~ student_t(nu, 0, s)` | `pm.HalfStudentT("x", nu=nu, sigma=s)` |
+| `real<lower=0> x` (no prior) | `pm.HalfFlat("x")` |
 
 See: https://github.com/pymc-devs/pymc/issues/8186
 

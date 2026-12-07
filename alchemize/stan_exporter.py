@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import re
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -28,6 +28,8 @@ class StanValidationPoint:
     point: list[float]
     logp: float
     dlogp: list[float]
+    constrained_point: list[float] | None = None
+    logp_no_jacobian: float | None = None
 
 
 @dataclass
@@ -36,7 +38,7 @@ class StanModelContext:
 
     stan_code: str
     params: list[StanParamInfo]
-    param_names: list[str]  # constrained names
+    param_names: list[str]  # constrained names (may include tp/gq)
     unc_param_names: list[str]  # unconstrained names
     n_params: int  # unconstrained count
     n_params_constrained: int
@@ -44,6 +46,7 @@ class StanModelContext:
     data_summary: dict[str, dict]  # name → {shape, dtype, min, max, mean}
     initial_point: StanValidationPoint
     extra_points: list[StanValidationPoint]
+    constrained_param_names: list[str] = field(default_factory=list)  # parameters block only
 
     def to_dict(self) -> dict:
         return {
@@ -132,12 +135,13 @@ class StanModelExporter:
 
         # Parameter info
         param_names = model.param_names()
+        constrained_param_names = model.param_names(include_tp=False, include_gq=False)
         unc_param_names = model.param_unc_names()
         n_constrained = model.param_num()
         n_unconstrained = model.param_unc_num()
 
         # Build param info list by grouping related parameters
-        params = _build_param_info(param_names, unc_param_names)
+        params = _build_param_info(constrained_param_names, unc_param_names)
 
         # Parse data from Stan code and provided data
         data_summary = self._extract_data_summary()
@@ -148,22 +152,30 @@ class StanModelExporter:
         # Initial point at zeros
         x0 = np.zeros(n_unconstrained)
         logp0, grad0 = model.log_density_gradient(x0)
+        c0 = model.param_constrain(x0, include_tp=False, include_gq=False)
+        logp0_no_jac = model.log_density(x0, propto=True, jacobian=False)
         initial = StanValidationPoint(
             point=x0.tolist(),
             logp=float(logp0),
             dlogp=grad0.tolist(),
+            constrained_point=c0.tolist(),
+            logp_no_jacobian=float(logp0_no_jac),
         )
 
         # Extra random points
         extra_points = []
         for _ in range(self._n_extra_points):
-            x = (rng.standard_normal(n_unconstrained) * 0.5).tolist()
-            logp, grad = model.log_density_gradient(np.array(x))
+            x_arr = rng.standard_normal(n_unconstrained) * 0.5
+            logp, grad = model.log_density_gradient(x_arr)
+            c_arr = model.param_constrain(x_arr, include_tp=False, include_gq=False)
+            logp_no_jac = model.log_density(x_arr, propto=True, jacobian=False)
             extra_points.append(
                 StanValidationPoint(
-                    point=x,
+                    point=x_arr.tolist(),
                     logp=float(logp),
                     dlogp=grad.tolist(),
+                    constrained_point=c_arr.tolist(),
+                    logp_no_jacobian=float(logp_no_jac),
                 )
             )
 
@@ -178,6 +190,7 @@ class StanModelExporter:
             data_summary=data_summary,
             initial_point=initial,
             extra_points=extra_points,
+            constrained_param_names=list(constrained_param_names),
         )
 
     def _extract_data_summary(self) -> dict[str, dict]:
