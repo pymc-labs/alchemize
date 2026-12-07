@@ -2,7 +2,9 @@
 
 Takes Stan code as input and produces equivalent PyMC Python code.
 Optionally validates by comparing logp values between BridgeStan and
-the generated PyMC model at identical unconstrained parameter points.
+the generated PyMC model on the constrained parameter scale (with
+``jacobian=False``, up to an additive constant), allowing PyMC to use
+its native unconstraining transforms.
 """
 
 from __future__ import annotations
@@ -44,15 +46,19 @@ CRITICAL RULES:
    data dict and returns a `pm.Model` instance.
 2. Use PyMC v5+ API — `import pymc as pm` and `import pytensor.tensor as pt`.
 3. Do NOT include sampling code — only model specification.
-4. Map Stan constraints to appropriate PyMC distributions:
+4. Map Stan constraints to appropriate PyMC distributions and let PyMC handle
+   unconstraining transforms natively:
    - `real<lower=0>` with `normal(0, s)` prior → `pm.HalfNormal("x", sigma=s)`
    - `real<lower=0>` with `cauchy(0, s)` prior → `pm.HalfCauchy("x", beta=s)`
    - `real<lower=0>` with `student_t(nu, 0, s)` prior → `pm.HalfStudentT("x", nu=nu, sigma=s)`
+   - `simplex[K]` → `pm.Dirichlet("x", a=...)` (never hand-roll ILR transforms with `pm.Flat`)
+   - `real<lower=0, upper=1>` → `pm.Beta(...)` or `pm.Uniform(..., lower=0, upper=1)`
    - `real<lower=0>` with other prior → use the prior distribution directly
      if it has positive support, or wrap with a bound
-   NOTE: The validator automatically corrects for the log(2) normalization
-   difference between PyMC's Half* distributions and Stan's convention.
-   Do NOT add manual log(2) correction potentials — just use the Half* distributions.
+   NOTE: The validator compares log-densities on the constrained scale
+   (`jacobian=False`) up to an additive constant. Do NOT hand-roll Stan's
+   bijectors with `pm.Flat` + `pm.Potential`, and do NOT add manual constant
+   or `log(2)` correction potentials.
 5. Translate Stan's 1-based indexing to Python's 0-based indexing.
 6. Use numpy arrays for data, pytensor.tensor for symbolic math operations.
 7. Vectorize where possible — avoid Python loops over observations.
@@ -60,16 +66,20 @@ CRITICAL RULES:
 9. Include all priors. If Stan specifies no prior (improper), use `pm.Flat()`.
 10. Include `observed=` for likelihood terms.
 11. Prefer standard PyMC distributions over manual `pm.Potential` when possible.
+12. Put all imports (`import numpy as np`, `import pymc as pm`,
+    `import pytensor.tensor as pt`) at module level so return type annotations
+    like `-> pm.Model` never raise `NameError` on import.
 
 OUTPUT FORMAT:
-Generate a Python function with this signature:
+Generate a Python module with module-level imports and this function signature:
 ```python
+import numpy as np
+import pymc as pm
+import pytensor.tensor as pt
+
+
 def make_model(data: dict) -> pm.Model:
     \"\"\"PyMC model transpiled from Stan.\"\"\"
-    import pymc as pm
-    import pytensor.tensor as pt
-    import numpy as np
-
     with pm.Model() as model:
         # ... model specification ...
         pass
@@ -169,9 +179,10 @@ class _AgentState:
     stan_code: str
     data: dict | None
     pymc_code: str
-    reference_points: list[dict]  # [{point, logp, dlogp}, ...]
+    reference_points: list[dict]  # [{point, logp, dlogp, constrained_point?, logp_no_jacobian?}, ...]
     n_unc_params: int
     unc_param_names: list[str]
+    constrained_param_names: list[str] = field(default_factory=list)
     tool_calls: int = 0
     validations: int = 0
     validated: bool = False
@@ -203,6 +214,7 @@ def _build_user_prompt(
     data: dict | None,
     reference_points: list[dict],
     unc_param_names: list[str],
+    constrained_param_names: list[str] | None = None,
 ) -> str:
     """Build the initial user message with Stan code and context."""
     parts = []
@@ -222,31 +234,63 @@ def _build_user_prompt(
                 parts.append(f"- `{name}`: shape={list(arr.shape)}, dtype={arr.dtype}")
         parts.append("")
 
-    # Parameter info
-    parts.append("## Unconstrained Parameter Names (from BridgeStan)")
-    parts.append(f"Total unconstrained parameters: {len(unc_param_names)}")
-    for i, name in enumerate(unc_param_names):
-        parts.append(f"- [{i}] {name}")
-    parts.append("")
-
-    # Validation targets
-    parts.append("## Validation Targets")
-    parts.append(
-        "Your PyMC model's logp (evaluated at unconstrained parameter values) "
-        "must match these BridgeStan reference values.\n"
+    use_constrained = bool(
+        constrained_param_names
+        and reference_points
+        and reference_points[0].get("constrained_point") is not None
+        and reference_points[0].get("logp_no_jacobian") is not None
     )
 
-    for i, pt in enumerate(reference_points):
-        label = "initial (all zeros)" if i == 0 else f"test point {i}"
-        parts.append(f"At {label}:")
-        parts.append(f"  unconstrained point = {pt['point']}")
-        parts.append(f"  logp = {pt['logp']:.10f}\n")
+    if use_constrained:
+        parts.append("## Parameter Names (from BridgeStan, constrained scale)")
+        parts.append(f"Total constrained parameters: {len(constrained_param_names)}")
+        for i, name in enumerate(constrained_param_names):
+            parts.append(f"- [{i}] {name}")
+        parts.append("")
 
-    parts.append(
-        "NOTE: The logp comparison uses the unconstrained parameterization. "
-        "Both BridgeStan and PyMC include the Jacobian adjustment for transforms. "
-        "The validation tool handles mapping unconstrained values to your PyMC model.\n"
-    )
+        parts.append("## Validation Targets (constrained scale, jacobian=False)")
+        parts.append(
+            "Your PyMC model's logp (evaluated on the constrained parameter scale "
+            "with `jacobian=False`) must match these BridgeStan reference values "
+            "up to an additive constant across all test points.\n"
+        )
+        for i, pt in enumerate(reference_points):
+            label = "initial point" if i == 0 else f"test point {i}"
+            parts.append(f"At {label}:")
+            parts.append(f"  constrained point = {pt['constrained_point']}")
+            parts.append(f"  logp (jacobian=False) = {pt['logp_no_jacobian']:.10f}\n")
+
+        parts.append(
+            "NOTE: Validation runs on the constrained scale (`jacobian=False`), so "
+            "PyMC's native unconstraining transforms (e.g. `pm.Dirichlet`, `pm.Beta`, "
+            "`pm.HalfNormal`) are used directly without matching Stan's internal bijectors. "
+            "Do NOT hand-roll transforms with `pm.Flat` + `pm.Potential`.\n"
+        )
+    else:
+        # Legacy unconstrained fallback
+        parts.append("## Unconstrained Parameter Names (from BridgeStan)")
+        parts.append(f"Total unconstrained parameters: {len(unc_param_names)}")
+        for i, name in enumerate(unc_param_names):
+            parts.append(f"- [{i}] {name}")
+        parts.append("")
+
+        parts.append("## Validation Targets")
+        parts.append(
+            "Your PyMC model's logp (evaluated at unconstrained parameter values) "
+            "must match these BridgeStan reference values.\n"
+        )
+
+        for i, pt in enumerate(reference_points):
+            label = "initial (all zeros)" if i == 0 else f"test point {i}"
+            parts.append(f"At {label}:")
+            parts.append(f"  unconstrained point = {pt['point']}")
+            parts.append(f"  logp = {pt['logp']:.10f}\n")
+
+        parts.append(
+            "NOTE: The logp comparison uses the unconstrained parameterization. "
+            "Both BridgeStan and PyMC include the Jacobian adjustment for transforms. "
+            "The validation tool handles mapping unconstrained values to your PyMC model.\n"
+        )
 
     parts.append(
         "Generate the `make_model(data)` function using `write_pymc_code`, "
@@ -306,10 +350,22 @@ def transpile_stan_to_pymc(
             "point": ctx.initial_point.point,
             "logp": ctx.initial_point.logp,
             "dlogp": ctx.initial_point.dlogp,
+            "constrained_point": ctx.initial_point.constrained_point,
+            "logp_no_jacobian": ctx.initial_point.logp_no_jacobian,
         },
     ]
     for pt in ctx.extra_points:
-        reference_points.append({"point": pt.point, "logp": pt.logp, "dlogp": pt.dlogp})
+        reference_points.append(
+            {
+                "point": pt.point,
+                "logp": pt.logp,
+                "dlogp": pt.dlogp,
+                "constrained_point": pt.constrained_point,
+                "logp_no_jacobian": pt.logp_no_jacobian,
+            }
+        )
+
+    constrained_param_names = list(ctx.constrained_param_names) or list(ctx.param_names)
 
     if verbose:
         print(f"  {ctx.n_params} unconstrained params, {len(reference_points)} validation points")
@@ -321,6 +377,7 @@ def transpile_stan_to_pymc(
         data,
         reference_points,
         list(ctx.unc_param_names),
+        constrained_param_names=constrained_param_names,
     )
 
     # Step 3: Agent loop
@@ -331,6 +388,7 @@ def transpile_stan_to_pymc(
         reference_points=reference_points,
         n_unc_params=ctx.n_params,
         unc_param_names=list(ctx.unc_param_names),
+        constrained_param_names=constrained_param_names,
         messages=[{"role": "user", "content": user_prompt}],
         timings=timings,
     )
@@ -484,13 +542,40 @@ def _tool_validate_model(state: _AgentState, verbose: bool) -> str:
             print(f"  [validate_model] Model construction error: {e}")
         return f"Error building PyMC model: {type(e).__name__}: {e}"
 
-    # Get the logp function in unconstrained space
+    # Determine whether constrained-scale validation data is available.
+    # Constrained-scale validation compares logp with jacobian=False at
+    # identical constrained parameter values (mapped via PyMC's own forward
+    # transforms), so PyMC and Stan can use different internal bijectors
+    # (e.g. stick-breaking vs ILR for Dirichlet/simplex).
+    use_constrained = bool(
+        state.constrained_param_names
+        and state.reference_points
+        and all(
+            ref.get("constrained_point") is not None and ref.get("logp_no_jacobian") is not None
+            for ref in state.reference_points
+        )
+    )
+
+    # Compile logp function
     try:
-        logp_fn = model.compile_logp()
+        logp_fn = model.compile_logp(jacobian=not use_constrained)
     except Exception as e:
         if verbose:
             print(f"  [validate_model] compile_logp error: {e}")
         return f"Error compiling logp function: {type(e).__name__}: {e}"
+
+    # Verify that the full transformed model (with Jacobian) also compiles and
+    # evaluates to a finite logp at its initial point.
+    try:
+        init_pt = model.initial_point()
+        unc_var_names = [v.name for v in model.value_vars]
+        if use_constrained:
+            full_logp_fn = model.compile_logp(jacobian=True)
+            init_logp = float(full_logp_fn(init_pt))
+            if not np.isfinite(init_logp):
+                return f"Error: model logp(jacobian=True) at initial_point is non-finite ({init_logp})."
+    except Exception as e:
+        return f"Error getting model variable info: {type(e).__name__}: {e}"
 
     # Count Half* distributions to compute log(2) correction.
     # Stan evaluates the full symmetric density on lower-bounded params without
@@ -506,17 +591,10 @@ def _tool_validate_model(state: _AgentState, verbose: bool) -> str:
             f"applying log(2) correction of {half_logp_correction:.4f}"
         )
 
-    # Map unconstrained point to PyMC's internal variable order
-    # We need to understand how PyMC orders its unconstrained parameters
-    # vs how BridgeStan does it
-    try:
-        model.initial_point()
-        unc_var_names = [v.name for v in model.value_vars]
-    except Exception as e:
-        return f"Error getting model variable info: {type(e).__name__}: {e}"
-
     # Build the report
     report_lines = []
+    if use_constrained:
+        report_lines.append("Validation mode: constrained scale (jacobian=False, bijector-independent)")
     errors = []
     eval_errors = []
 
@@ -528,16 +606,22 @@ def _tool_validate_model(state: _AgentState, verbose: bool) -> str:
     point_results = []  # list of (label, ref_logp, pymc_logp)
 
     for i, ref in enumerate(state.reference_points):
-        label = "initial (all zeros)" if i == 0 else f"test point {i}"
-        unc_point = np.array(ref["point"])
+        label = "initial point" if i == 0 else f"test point {i}"
 
-        # Build a point dict for PyMC: map unconstrained values to PyMC variables
+        # Build a point dict for PyMC
         try:
-            point_dict = _map_unc_point_to_pymc(
-                model,
-                unc_point,
-                state.unc_param_names,
-            )
+            if use_constrained:
+                point_dict = _map_constrained_point_to_pymc(
+                    model,
+                    np.asarray(ref["constrained_point"], dtype=float),
+                    state.constrained_param_names,
+                )
+            else:
+                point_dict = _map_unc_point_to_pymc(
+                    model,
+                    np.asarray(ref["point"], dtype=float),
+                    state.unc_param_names,
+                )
         except Exception as e:
             report_lines.append(f"{label}: ERROR mapping point: {e}")
             eval_errors.append(f"{label}: point mapping error: {e}")
@@ -552,7 +636,7 @@ def _tool_validate_model(state: _AgentState, verbose: bool) -> str:
             eval_errors.append(f"{label}: logp evaluation error: {e}")
             continue
 
-        ref_logp = ref["logp"]
+        ref_logp = float(ref["logp_no_jacobian"]) if use_constrained else float(ref["logp"])
         # Apply Half* correction first: subtract log(2) per Half* distribution
         # to match Stan's convention of not normalizing symmetric priors
         # on lower-bounded parameters.
@@ -647,6 +731,114 @@ def _tool_validate_model(state: _AgentState, verbose: bool) -> str:
             f"\nPyMC model variables (unconstrained): {unc_var_names}\n"
             f"BridgeStan parameter names: {state.unc_param_names}"
         )
+
+
+def _group_stan_constrained_params(
+    constrained_point: np.ndarray,
+    stan_param_names: list[str],
+) -> dict[str, np.ndarray]:
+    """Group BridgeStan constrained parameter vector into named numpy arrays.
+
+    Handles scalars (`mu`), 1D vectors (`theta.1`, `theta.2`), and N-D arrays/matrices
+    (`W.1.1`, `W.2.1`, ...) using Stan's 1-based dot-index suffixes directly so the
+    reconstructed array has the exact Stan shape regardless of memory layout.
+    """
+    grouped: dict[str, list[tuple[tuple[int, ...], float]]] = {}
+    for val, full_name in zip(constrained_point, stan_param_names):
+        parts = full_name.split(".")
+        base = parts[0]
+        if len(parts) > 1 and all(p.isdigit() for p in parts[1:]):
+            idx = tuple(int(p) - 1 for p in parts[1:])
+        else:
+            idx = ()
+        grouped.setdefault(base, []).append((idx, float(val)))
+
+    arrays: dict[str, np.ndarray] = {}
+    for base, entries in grouped.items():
+        if len(entries) == 1 and entries[0][0] == ():
+            arrays[base] = np.asarray(entries[0][1], dtype=float)
+        else:
+            ndim = len(entries[0][0])
+            shape = tuple(max(e[0][d] for e in entries) + 1 for d in range(ndim))
+            arr = np.empty(shape, dtype=float)
+            for idx, val in entries:
+                arr[idx] = val
+            arrays[base] = arr
+    return arrays
+
+
+def _map_constrained_point_to_pymc(
+    model,
+    constrained_point: np.ndarray,
+    stan_param_names: list[str],
+) -> dict:
+    """Map a BridgeStan constrained point to a PyMC value-var point dict.
+
+    Matches each PyMC free RV to its corresponding constrained Stan parameter by
+    name, then applies PyMC's own forward transform (`transform.forward`) so the
+    resulting point dict can be passed directly to `model.compile_logp(jacobian=False)`.
+    This makes validation independent of whether Stan and PyMC use the same
+    unconstraining bijector (e.g. ILR vs stick-breaking for simplices).
+    """
+    import pytensor.tensor as pt
+
+    stan_arrays = _group_stan_constrained_params(constrained_point, stan_param_names)
+    init_pt = model.initial_point()
+    point_dict: dict = {}
+    rv_givens: dict = {}
+
+    for rv in model.free_RVs:
+        rv_name = rv.name
+        value_var = model.rvs_to_values[rv]
+        transform = model.rvs_to_transforms.get(rv)
+
+        # Match RV name to Stan constrained parameter name
+        c_val = None
+        if rv_name in stan_arrays:
+            c_val = stan_arrays[rv_name]
+        else:
+            for stan_base, arr in stan_arrays.items():
+                if stan_base.replace(".", "_") == rv_name:
+                    c_val = arr
+                    break
+
+        if c_val is None:
+            raise KeyError(
+                f"Could not match PyMC RV '{rv_name}' to any Stan constrained parameter "
+                f"(available: {sorted(stan_arrays.keys())})"
+            )
+
+        c_arr = np.asarray(c_val, dtype=float)
+        # Align shape with RV's expected constrained shape when unambiguous
+        rv_shape = tuple(s for s in rv.type.shape if s is not None)
+        if len(rv_shape) == rv.ndim and c_arr.shape != rv_shape:
+            if c_arr.size == int(np.prod(rv_shape)):
+                c_arr = c_arr.reshape(rv_shape)
+
+        rv_givens[rv] = c_arr
+
+        if transform is None:
+            if value_var.ndim == 0:
+                point_dict[value_var.name] = float(c_arr.reshape(()))
+            else:
+                target_shape = np.asarray(init_pt[value_var.name]).shape
+                point_dict[value_var.name] = c_arr.reshape(target_shape)
+        else:
+            unc_expr = transform.forward(pt.as_tensor_variable(c_arr), *rv.owner.inputs)
+            # Only pass givens for RVs that actually appear in unc_expr's inputs
+            relevant_givens = {k: v for k, v in rv_givens.items() if k is not rv}
+            try:
+                unc_val = unc_expr.eval(relevant_givens) if relevant_givens else unc_expr.eval()
+            except Exception:
+                unc_val = unc_expr.eval()
+            unc_arr = np.asarray(unc_val, dtype=float)
+            if value_var.ndim == 0:
+                point_dict[value_var.name] = float(unc_arr.reshape(()))
+            else:
+                target_shape = np.asarray(init_pt[value_var.name]).shape
+                point_dict[value_var.name] = unc_arr.reshape(target_shape)
+
+    return point_dict
 
 
 def _map_unc_point_to_pymc(
